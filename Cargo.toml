@@ -2,6 +2,7 @@
 name = "fjall_expanded"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 
 [dependencies]
 fjall_expanded_derive = { version = "0.1.0", path = "fjall_expanded_derive", optional = true }
@@ -20,14 +21,28 @@ migrateable = { git = "https://github.com/styris-ame/migrateable-rs", optional =
 log = "0.4"
 tempfile = "3"
 tar = "0.4"
-zstd = "0.13"
+zstd = "0.14"
 fs-more = "0.8"
 fs4 = "1.1"
 bytesize = "2"
-arc-swap = "1.9.2"
-jiff = "0.2"
+arc-swap = "1.9.5"
+jiff = "1.0"
 uuid = { version = "1", features = ["v7", "fast-rng"] }
 charabia = { version = "0.10.0", optional = true, default-features = false }
+
+# The app's stored types derive zerompk and specta, so these must resolve to the same crates the app uses
+axum = { version = "0.8", optional = true }
+http-body-util = { version = "0.1", optional = true }
+tokio = { version = "1", optional = true, features = ["rt", "sync", "time"] }
+futures-util = { version = "0.3", optional = true }
+zerompk = { git = "https://github.com/styris-forks/zerompk", branch = "main", optional = true }
+specta = { version = "2.0.0-rc.28", optional = true, features = ["derive", "bytes"] }
+specta-typescript = { version = "0.0.15", optional = true }
+base64 = { version = "0.23", optional = true }
+xxhash-rust = { version = "0.8", optional = true, features = ["xxh3"] }
+blake3 = { version = "1.8", optional = true }
+getrandom = { version = "0.4", optional = true }
+http-range-header = { version = "1", optional = true }
 
 [features]
 default = ["derive", "bytes", "migrateable"]
@@ -35,3 +50,31 @@ derive = ["fjall_expanded_derive"]
 bytes = ["fjall/bytes_1"]
 migrateable = ["dep:migrateable"]
 search = ["migrateable", "dep:charabia"]
+overseer = [
+  "migrateable",
+  "derive",
+  "bytes",
+  "dep:axum",
+  "dep:http-body-util",
+  "dep:tokio",
+  "dep:futures-util",
+  "dep:zerompk",
+  "zerompk/derive",
+  "zerompk/bytes",
+  "zerompk/uuid",
+  "dep:specta",
+  "dep:specta-typescript",
+  "dep:base64",
+  "dep:xxhash-rust",
+  "dep:blake3",
+  "dep:getrandom",
+  "dep:http-range-header",
+]
+
+[[example]]
+name = "charabia_mem"
+required-features = ["search"]
+
+[[example]]
+name = "search_bench"
+required-features = ["search"]

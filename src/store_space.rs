@@ -11,7 +11,7 @@ use crate::{DataGuard, ReturnType};
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx};
 
 use crate::managed_database::{SpaceGroup, SpaceOptions};
-use crate::{KeySource, Readable, WriteTxExtensions};
+use crate::{KeySource, OverseerKey, OverseerStoreValue, Readable, WriteTxExtensions};
 
 // ── StoreSpace struct ──────────────────────────────────────────────────
 
@@ -35,15 +35,30 @@ where
     }
 }
 
+#[cfg(feature = "overseer")]
+impl<K: KeySource<K>, V: TryFrom<Slice> + TryInto<Slice>> crate::overseer::SpaceHandle for StoreSpace<K, V> {
+    fn primary_keyspace(&self) -> &str {
+        crate::overseer::keyspace_name(&self.inner)
+    }
+}
+
 // ── Constructors ───────────────────────────────────────────────────────
 
 impl<K, V> StoreSpace<K, V>
 where
-    K: KeySource<K>,
+    K: KeySource<K> + OverseerKey,
     V: TryFrom<Slice> + TryInto<Slice>,
+    <V as TryFrom<Slice>>::Error: Into<anyhow::Error>,
+    <V as TryInto<Slice>>::Error: Into<anyhow::Error>,
 {
-    pub fn open(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
-        let keyspace = group.open_keyspace(group.full_name(name), options)?;
+    /// `M` is inferred, and only tells Overseer whether `V` is a type of its own or plain `Slice`.
+    pub fn open<M: 'static>(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self>
+    where
+        V: OverseerStoreValue<M>,
+    {
+        let keyspace = group.open_keyspace(group.full_name(&name), options)?;
+        #[cfg(feature = "overseer")]
+        group.register(&name, crate::overseer::Registration::store::<K, V, M>(&keyspace))?;
         let database = group.database().clone();
         Ok(Self {
             inner: keyspace,
@@ -55,7 +70,10 @@ where
     /// Opens the keyspace. An unversioned store has nothing to migrate, so this is
     /// just [`open`](Self::open) under the name its versioned siblings use, letting
     /// a whole store be declared with one consistent call.
-    pub fn stage_open(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
+    pub fn stage_open<M: 'static>(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self>
+    where
+        V: OverseerStoreValue<M>,
+    {
         Self::open(group, name, options)
     }
 }

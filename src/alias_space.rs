@@ -12,7 +12,7 @@ use crate::{AliasGuard, key_slice::ToKeySlice};
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx};
 
 use crate::managed_database::{SpaceGroup, SpaceOptions};
-use crate::{KeySource, Readable, WriteTxExtensions};
+use crate::{KeySource, OverseerKey, Readable, WriteTxExtensions};
 
 // ── AliasGuard ─────────────────────────────────────────────────────────
 
@@ -23,7 +23,6 @@ pub struct AliasSpace<K: KeySource<K>, V: KeySource<V>> {
     database: OptimisticTxDatabase,
     _marker: PhantomData<fn() -> (K, V)>,
 }
-
 
 impl<K, V> Clone for AliasSpace<K, V>
 where
@@ -39,15 +38,24 @@ where
     }
 }
 
+#[cfg(feature = "overseer")]
+impl<K: KeySource<K>, V: KeySource<V>> crate::overseer::SpaceHandle for AliasSpace<K, V> {
+    fn primary_keyspace(&self) -> &str {
+        crate::overseer::keyspace_name(&self.inner)
+    }
+}
+
 // ── Constructors ───────────────────────────────────────────────────────
 
 impl<K, V> AliasSpace<K, V>
 where
-    K: KeySource<K>,
-    V: KeySource<V>,
+    K: KeySource<K> + OverseerKey,
+    V: KeySource<V> + OverseerKey,
 {
     pub fn open(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
-        let keyspace = group.open_keyspace(group.full_name(name), options)?;
+        let keyspace = group.open_keyspace(group.full_name(&name), options)?;
+        #[cfg(feature = "overseer")]
+        group.register(&name, crate::overseer::Registration::alias::<K, V>(&keyspace))?;
         let database = group.database().clone();
         Ok(Self {
             inner: keyspace,

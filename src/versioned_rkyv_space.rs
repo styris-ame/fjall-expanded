@@ -14,8 +14,8 @@ use rkyv::bytecheck::CheckBytes;
 use rkyv::ser::allocator::ArenaHandle;
 use rkyv::{Archive, Deserialize, Portable, Serialize, rancor};
 
-use crate::schema_map_space::{SpaceSchema, ValidatedSchema};
 use crate::SchemaMapSpace;
+use crate::schema_map_space::{SpaceSchema, ValidatedSchema};
 use crate::versioned_key::{make_versioned_prefix, make_versioned_range};
 use crate::versioned_key_slice::ToVersionedKeySlice;
 use crate::{KeySource, ReturnType, VersionedKey};
@@ -23,7 +23,7 @@ use crate::{KeySource, ReturnType, VersionedKey};
 use fjall::{Iter, OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx, OwnedWriteBatch};
 
 use crate::managed_database::{SpaceGroup, SpaceOptions};
-use crate::{IterExtensions, Readable, WriteTxExtensions};
+use crate::{IterExtensions, OverseerKey, OverseerValue, Readable, WriteTxExtensions};
 
 // ── TryToRkyvSlice ─────────────────────────────────────────────────────
 
@@ -182,13 +182,30 @@ where
 
 // ── Constructors ───────────────────────────────────────────────────────
 
+#[cfg(feature = "overseer")]
+impl<K, V> crate::overseer::SpaceHandle for VersionedRkyvSpace<K, V>
+where
+    K: Migrateable,
+    K::Current: KeySource<K::Current>,
+    V: Migrateable,
+    V::Current: Archive,
+    <V::Current as Archive>::Archived: Portable
+        + Deserialize<V::Current, HighDeserializer<rancor::Error>>
+        + for<'a> CheckBytes<HighValidator<'a, rancor::Error>>,
+    V::Current: for<'a> Serialize<HighSerializer<Vec<u8>, ArenaHandle<'a>, rancor::Error>>,
+{
+    fn primary_keyspace(&self) -> &str {
+        crate::overseer::keyspace_name(&self.inner)
+    }
+}
+
 impl<'kc, 'vc, K, V> VersionedRkyvSpace<K, V>
 where
     K: Migrateable + 'static,
-    K::Current: KeySource<K::Current>,
+    K::Current: KeySource<K::Current> + OverseerKey,
     K::CurrentLifetimed<'kc>: KeySource<K::CurrentLifetimed<'kc>>,
     V: Migrateable + 'static,
-    V::Current: Archive,
+    V::Current: Archive + OverseerValue,
     <V::Current as Archive>::Archived: Portable
         + Deserialize<V::Current, HighDeserializer<rancor::Error>>
         + for<'a> CheckBytes<HighValidator<'a, rancor::Error>>,
@@ -204,9 +221,11 @@ where
     /// after every space has validated. Validation reads only, so a schema
     /// mismatch here leaves the store untouched.
     pub fn stage_open(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
-        let (space, full_name, validated, schema_map) = Self::open_and_validate(group, name, options)?;
+        let (space, full_name, validated, schema_map) = Self::open_and_validate(group, &name, options)?;
         let migrator = space.clone();
         group.defer_migration(move || migrator.run_migration(&full_name, &validated, &schema_map));
+        #[cfg(feature = "overseer")]
+        group.register(name, crate::overseer::Registration::versioned_rkyv::<K, V>(&space.inner))?;
         Ok(space)
     }
 
@@ -440,7 +459,7 @@ where
     // ── IterExtensions mirrors ─────────────────────────────────────
 
     pub fn iter_guarded(&self, tx: &impl Readable) -> impl Iterator<Item = RkyvGuard<K::Current, V::Current>> {
-        tx.iter(&self.database, &self.inner).map(|g| RkyvGuard::new(g))
+        tx.iter(&self.database, &self.inner).map(RkyvGuard::new)
     }
 
     pub fn iter_keys(&self, tx: &impl Readable) -> impl Iterator<Item = fjall::Result<VersionedKey<K::Current>>> {
@@ -472,7 +491,7 @@ where
         prefix: P,
     ) -> impl Iterator<Item = RkyvGuard<K::Current, V::Current>> {
         tx.prefix(&self.database, &self.inner, make_versioned_prefix(K::CURRENT_VERSION, V::CURRENT_VERSION, prefix))
-            .map(|g| RkyvGuard::new(g))
+            .map(RkyvGuard::new)
     }
 
     pub fn iter_keys_prefixed<P: AsRef<[u8]>>(
@@ -497,7 +516,7 @@ where
     }
 
     pub fn iter_guarded_rev(&self, tx: &impl Readable) -> impl Iterator<Item = RkyvGuard<K::Current, V::Current>> {
-        tx.iter(&self.database, &self.inner).rev().map(|g| RkyvGuard::new(g))
+        tx.iter(&self.database, &self.inner).rev().map(RkyvGuard::new)
     }
 
     pub fn iter_keys_rev(&self, tx: &impl Readable) -> impl Iterator<Item = fjall::Result<VersionedKey<K::Current>>> {
@@ -531,7 +550,7 @@ where
     ) -> impl Iterator<Item = RkyvGuard<K::Current, V::Current>> {
         tx.prefix(&self.database, &self.inner, make_versioned_prefix(K::CURRENT_VERSION, V::CURRENT_VERSION, prefix))
             .rev()
-            .map(|g| RkyvGuard::new(g))
+            .map(RkyvGuard::new)
     }
 
     pub fn iter_keys_prefixed_rev<P: AsRef<[u8]>>(
@@ -582,7 +601,7 @@ where
         tx: &impl Readable,
         range: R,
     ) -> impl Iterator<Item = RkyvGuard<K::Current, V::Current>> {
-        self.stored_range(tx, range).map(|g| RkyvGuard::new(g))
+        self.stored_range(tx, range).map(RkyvGuard::new)
     }
 
     pub fn range_keys<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
@@ -620,7 +639,7 @@ where
         tx: &impl Readable,
         range: R,
     ) -> impl Iterator<Item = RkyvGuard<K::Current, V::Current>> {
-        self.stored_range(tx, range).rev().map(|g| RkyvGuard::new(g))
+        self.stored_range(tx, range).rev().map(RkyvGuard::new)
     }
 
     pub fn range_keys_rev<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
@@ -712,7 +731,7 @@ where
 
         let result =
             tx.update_fetch(&self.inner, key.to_slice(K::CURRENT_VERSION, V::CURRENT_VERSION), |old: Option<&UserValue>| {
-                let typed_old = old.map(|v| TrustedRkyvRef::<V::Current>::new(v));
+                let typed_old = old.map(TrustedRkyvRef::<V::Current>::new);
 
                 match f(typed_old) {
                     Some(new_val) => match new_val.try_to_slice() {
@@ -747,7 +766,7 @@ where
 
         let result =
             tx.fetch_update(&self.inner, key.to_slice(K::CURRENT_VERSION, V::CURRENT_VERSION), |old: Option<&UserValue>| {
-                let typed_old = old.map(|v| TrustedRkyvRef::<V::Current>::new(v));
+                let typed_old = old.map(TrustedRkyvRef::<V::Current>::new);
 
                 match f(typed_old) {
                     Some(new_val) => match new_val.try_to_slice() {

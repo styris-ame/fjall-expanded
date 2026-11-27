@@ -87,7 +87,7 @@ enum SchemaType {
 
 impl SchemaMapSpace {
     pub fn open(database: &OptimisticTxDatabase) -> fjall::Result<Self> {
-        let keyspace = database.keyspace(SCHEMA_MAP_KEYSPACE, || KeyspaceCreateOptions::default())?;
+        let keyspace = database.keyspace(SCHEMA_MAP_KEYSPACE, KeyspaceCreateOptions::default)?;
         Ok(Self {
             inner: keyspace,
             database: database.clone(),
@@ -221,6 +221,25 @@ impl SchemaMapSpace {
             self.update_space_schema(key, next)?;
         }
         Ok(())
+    }
+
+    /// Every key and value version recorded for the space stored under `key`, read through `tx`.
+    #[cfg(feature = "overseer")]
+    pub(crate) fn recorded_versions(&self, tx: &impl crate::Readable, key: &str) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for stored in tx.iter_keys_prefixed(&self.database, &self.inner, encode_key_prefix(&key)?) {
+            let stored: SpaceKey<SchemaKey> = stored?.into();
+            let stored = stored.get();
+            if stored.key != key {
+                continue;
+            }
+            match stored.schema_type {
+                SchemaType::Key => keys.push(stored.version),
+                SchemaType::Value => values.push(stored.version),
+            }
+        }
+        Ok((keys, values))
     }
 
     pub(crate) fn remove_space(&self, key: &str) -> anyhow::Result<()> {

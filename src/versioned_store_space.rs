@@ -9,15 +9,15 @@ use migrateable::MigrateDataKind;
 use migrateable::Migrateable;
 
 use crate::DataGuard;
+use crate::SchemaMapSpace;
 use crate::schema_map_space::{SpaceSchema, ValidatedSchema};
 use crate::versioned_key::{VersionedKey, make_versioned_prefix, make_versioned_range};
-use crate::SchemaMapSpace;
 use crate::{ReturnType, versioned_key_slice::ToVersionedKeySlice};
 
 use fjall::{Iter, OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx, OwnedWriteBatch};
 
 use crate::managed_database::{SpaceGroup, SpaceOptions};
-use crate::{IterExtensions, KeySource, Readable, WriteTxExtensions};
+use crate::{IterExtensions, KeySource, OverseerKey, OverseerStoreValue, Readable, WriteTxExtensions};
 
 // ── V::CurrentersionedStoreSpace struct ──────────────────────────────────────────────────
 
@@ -47,23 +47,44 @@ where
     }
 }
 
+#[cfg(feature = "overseer")]
+impl<K, V> crate::overseer::SpaceHandle for VersionedStoreSpace<K, V>
+where
+    K: Migrateable,
+    K::Current: KeySource<K::Current>,
+    V: Migrateable,
+    V::Current: TryFrom<Slice> + TryInto<Slice>,
+{
+    fn primary_keyspace(&self) -> &str {
+        crate::overseer::keyspace_name(&self.inner)
+    }
+}
+
 // ── Constructors ───────────────────────────────────────────────────────
 
 impl<K, V> VersionedStoreSpace<K, V>
 where
     K: Migrateable + 'static,
-    K::Current: KeySource<K::Current>,
+    K::Current: KeySource<K::Current> + OverseerKey,
     V: Migrateable + 'static,
     V::Current: TryFrom<Slice> + TryInto<Slice>,
+    <V::Current as TryFrom<Slice>>::Error: Into<anyhow::Error>,
+    <V::Current as TryInto<Slice>>::Error: Into<anyhow::Error>,
 {
     /// Opens the keyspace and validates its stored schema against the current
     /// types, returning the live space with its data migration queued to run
     /// after every space has validated. Validation reads only, so a schema
-    /// mismatch here leaves the store untouched.
-    pub fn stage_open(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
-        let (space, full_name, validated, schema_map) = Self::open_and_validate(group, name, options)?;
+    /// mismatch here leaves the store untouched. `M` is inferred, and only tells
+    /// Overseer whether the value is a type of its own or plain `Slice`.
+    pub fn stage_open<M: 'static>(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self>
+    where
+        V::Current: OverseerStoreValue<M>,
+    {
+        let (space, full_name, validated, schema_map) = Self::open_and_validate(group, &name, options)?;
         let migrator = space.clone();
         group.defer_migration(move || migrator.run_migration(&full_name, &validated, &schema_map));
+        #[cfg(feature = "overseer")]
+        group.register(name, crate::overseer::Registration::versioned_store::<K, V, M>(&space.inner))?;
         Ok(space)
     }
 
@@ -278,7 +299,7 @@ where
     // ── IterExtensions mirrors ─────────────────────────────────────
 
     pub fn iter_guarded(&self, tx: &impl Readable) -> impl Iterator<Item = DataGuard<K::Current, V::Current>> {
-        tx.iter(&self.database, &self.inner).map(|g| DataGuard::new(g))
+        tx.iter(&self.database, &self.inner).map(DataGuard::new)
     }
 
     pub fn iter_keys(&self, tx: &impl Readable) -> impl Iterator<Item = Result<VersionedKey<K::Current>>> {
@@ -310,7 +331,7 @@ where
         prefix: P,
     ) -> impl Iterator<Item = DataGuard<K::Current, V::Current>> {
         tx.prefix(&self.database, &self.inner, make_versioned_prefix(K::CURRENT_VERSION, V::CURRENT_VERSION, prefix))
-            .map(|g| DataGuard::new(g))
+            .map(DataGuard::new)
     }
 
     pub fn iter_keys_prefixed<P: AsRef<[u8]>>(
@@ -335,7 +356,7 @@ where
     }
 
     pub fn iter_guarded_rev(&self, tx: &impl Readable) -> impl Iterator<Item = DataGuard<K::Current, V::Current>> {
-        tx.iter(&self.database, &self.inner).rev().map(|g| DataGuard::new(g))
+        tx.iter(&self.database, &self.inner).rev().map(DataGuard::new)
     }
 
     pub fn iter_keys_rev(&self, tx: &impl Readable) -> impl Iterator<Item = Result<VersionedKey<K::Current>>> {
@@ -369,7 +390,7 @@ where
     ) -> impl Iterator<Item = DataGuard<K::Current, V::Current>> {
         tx.prefix(&self.database, &self.inner, make_versioned_prefix(K::CURRENT_VERSION, V::CURRENT_VERSION, prefix))
             .rev()
-            .map(|g| DataGuard::new(g))
+            .map(DataGuard::new)
     }
 
     pub fn iter_keys_prefixed_rev<P: AsRef<[u8]>>(
@@ -420,7 +441,7 @@ where
         tx: &impl Readable,
         range: R,
     ) -> impl Iterator<Item = DataGuard<K::Current, V::Current>> {
-        self.stored_range(tx, range).map(|g| DataGuard::new(g))
+        self.stored_range(tx, range).map(DataGuard::new)
     }
 
     pub fn range_keys<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
@@ -458,7 +479,7 @@ where
         tx: &impl Readable,
         range: R,
     ) -> impl Iterator<Item = DataGuard<K::Current, V::Current>> {
-        self.stored_range(tx, range).rev().map(|g| DataGuard::new(g))
+        self.stored_range(tx, range).rev().map(DataGuard::new)
     }
 
     pub fn range_keys_rev<RK: AsRef<[u8]>, R: RangeBounds<RK>>(

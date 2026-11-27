@@ -2,8 +2,7 @@ use std::marker::PhantomData;
 use std::ops::RangeBounds;
 
 use anyhow::Result;
-use bytes::Bytes;
-use easy_rkyv::{Rkyv, TrustedRkyv, TrustedRkyvImpl, TrustedRkyvRef};
+use easy_rkyv::{TrustedRkyv, TrustedRkyvRef};
 use fjall::{Slice, UserValue};
 use rkyv::api::high::{HighDeserializer, HighSerializer, HighValidator};
 use rkyv::bytecheck::CheckBytes;
@@ -17,71 +16,9 @@ use crate::{ReturnType, RkyvGuard};
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx};
 
 use crate::managed_database::{SpaceGroup, SpaceOptions};
-use crate::{KeySource, Readable, WriteTxExtensions};
+use crate::{KeySource, OverseerKey, OverseerValue, Readable, WriteTxExtensions};
 
-// ── TryToRkyvSlice ─────────────────────────────────────────────────────
-
-pub trait TryToRkyvSlice<V> {
-    fn try_to_slice(self) -> Result<Slice>;
-}
-
-impl<V> TryToRkyvSlice<V> for TrustedRkyv<V, Slice>
-where
-    V: Archive,
-    V::Archived:
-        Portable + Deserialize<V, HighDeserializer<rancor::Error>> + for<'a> CheckBytes<HighValidator<'a, rancor::Error>>,
-{
-    fn try_to_slice(self) -> Result<Slice> {
-        Ok(self.into_bytes())
-    }
-}
-
-impl<V> TryToRkyvSlice<V> for TrustedRkyv<V, Vec<u8>>
-where
-    V: Archive,
-    V::Archived:
-        Portable + Deserialize<V, HighDeserializer<rancor::Error>> + for<'a> CheckBytes<HighValidator<'a, rancor::Error>>,
-{
-    #[cfg(feature = "bytes")]
-    fn try_to_slice(self) -> Result<Slice> {
-        Ok(self.into_bytes().into())
-    }
-    #[cfg(not(feature = "bytes"))]
-    fn try_to_slice(self) -> Result<Slice> {
-        Ok(self.into_bytes().to_vec().into())
-    }
-}
-
-impl<V> TryToRkyvSlice<V> for TrustedRkyv<V, Bytes>
-where
-    V: Archive,
-    V::Archived:
-        Portable + Deserialize<V, HighDeserializer<rancor::Error>> + for<'a> CheckBytes<HighValidator<'a, rancor::Error>>,
-{
-    fn try_to_slice(self) -> Result<Slice> {
-        Ok(self.into_bytes().into())
-    }
-}
-
-impl<'a, V> TryToRkyvSlice<V> for TrustedRkyvRef<'a, V>
-where
-    V: Archive,
-    V::Archived:
-        Portable + Deserialize<V, HighDeserializer<rancor::Error>> + for<'b> CheckBytes<HighValidator<'b, rancor::Error>>,
-{
-    fn try_to_slice(self) -> Result<Slice> {
-        Ok(TrustedRkyvImpl::bytes(&self).into())
-    }
-}
-
-impl<V> TryToRkyvSlice<V> for V
-where
-    V: for<'a> Serialize<HighSerializer<Vec<u8>, ArenaHandle<'a>, rancor::Error>>,
-{
-    fn try_to_slice(self) -> Result<Slice> {
-        Ok(Rkyv::serialize(&self)?.into())
-    }
-}
+pub use crate::versioned_rkyv_space::TryToRkyvSlice;
 
 // ── RkyvSpace struct ──────────────────────────────────────────────────
 
@@ -115,9 +52,8 @@ where
     }
 }
 
-// ── Constructors ───────────────────────────────────────────────────────
-
-impl<K, V> RkyvSpace<K, V>
+#[cfg(feature = "overseer")]
+impl<K, V> crate::overseer::SpaceHandle for RkyvSpace<K, V>
 where
     K: KeySource<K>,
     V: Archive,
@@ -125,8 +61,25 @@ where
         Portable + Deserialize<V, HighDeserializer<rancor::Error>> + for<'a> CheckBytes<HighValidator<'a, rancor::Error>>,
     V: for<'a> Serialize<HighSerializer<Vec<u8>, ArenaHandle<'a>, rancor::Error>>,
 {
+    fn primary_keyspace(&self) -> &str {
+        crate::overseer::keyspace_name(&self.inner)
+    }
+}
+
+// ── Constructors ───────────────────────────────────────────────────────
+
+impl<K, V> RkyvSpace<K, V>
+where
+    K: KeySource<K> + OverseerKey,
+    V: Archive + OverseerValue,
+    V::Archived:
+        Portable + Deserialize<V, HighDeserializer<rancor::Error>> + for<'a> CheckBytes<HighValidator<'a, rancor::Error>>,
+    V: for<'a> Serialize<HighSerializer<Vec<u8>, ArenaHandle<'a>, rancor::Error>>,
+{
     pub fn open(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
-        let keyspace = group.open_keyspace(group.full_name(name), options)?;
+        let keyspace = group.open_keyspace(group.full_name(&name), options)?;
+        #[cfg(feature = "overseer")]
+        group.register(&name, crate::overseer::Registration::rkyv::<K, V>(&keyspace))?;
         let database = group.database().clone();
         Ok(Self {
             inner: keyspace,

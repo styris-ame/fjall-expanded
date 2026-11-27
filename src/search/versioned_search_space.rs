@@ -80,6 +80,12 @@ where
         let (space, documents_name, validated, schema_map) = Self::open_and_validate(group, options)?;
         let migrator = space.clone();
         group.defer_migration(move || migrator.run_migration(&documents_name, &validated, &schema_map));
+        #[cfg(feature = "overseer")]
+        group.register_hidden(
+            "search",
+            crate::overseer::HiddenKind::VersionedSearch,
+            &[&space.index.postings, &space.index.documents],
+        )?;
         Ok(space)
     }
 

@@ -40,6 +40,8 @@ impl<K: KeySource<K>> SearchSpace<K> {
     pub fn open(group: &mut SpaceGroup, options: SpaceOptions) -> Result<Self> {
         let postings = group.open_keyspace(group.full_name("postings"), options.clone())?;
         let documents = group.open_keyspace(group.full_name("documents"), options)?;
+        #[cfg(feature = "overseer")]
+        group.register_hidden("search", crate::overseer::HiddenKind::Search, &[&postings, &documents])?;
         let database = group.database().clone();
         Ok(Self {
             index: Index {

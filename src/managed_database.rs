@@ -1,14 +1,18 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::io::{Read, Write};
+use std::mem::DropGuard;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
-use fjall::config::{BlockSizePolicy, BloomConstructionPolicy, CompressionPolicy, FilterPolicy, FilterPolicyEntry, PartitioningPolicy};
+use fjall::config::{
+    BlockSizePolicy, BloomConstructionPolicy, CompressionPolicy, FilterPolicy, FilterPolicyEntry, PartitioningPolicy,
+};
 use fjall::{CompressionType, KvSeparationOptions};
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, OwnedWriteBatch, PersistMode};
 
@@ -46,6 +50,12 @@ pub fn namespaced(namespace: impl AsRef<str>, name: impl AsRef<str>) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    feature = "overseer",
+    derive(zerompk::ToMessagePack, zerompk::FromMessagePack, specta::Type),
+    msgpack(map),
+    specta(collect = false)
+)]
 pub struct BlobOptions {
     pub file_target_size: u64,
     pub separation_threshold: u32,
@@ -90,12 +100,24 @@ struct FormatFingerprint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    feature = "overseer",
+    derive(zerompk::ToMessagePack, zerompk::FromMessagePack, specta::Type),
+    msgpack(map),
+    specta(collect = false)
+)]
 pub enum FilterConfig {
     Disabled,
     BloomBitsPerKey(u8),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    feature = "overseer",
+    derive(zerompk::ToMessagePack, zerompk::FromMessagePack, specta::Type),
+    msgpack(map),
+    specta(collect = false)
+)]
 pub struct SpaceOptions {
     pub max_memtable_size: u64,
     pub data_block_size: u32,
@@ -225,7 +247,7 @@ impl SpaceOptions {
         }
 
         if self.disable_compression {
-            options = options.data_block_compression_policy(CompressionPolicy::new(&[CompressionType::None]))
+            options = options.data_block_compression_policy(CompressionPolicy::new([CompressionType::None]))
         }
 
         options
@@ -483,6 +505,178 @@ impl ManagedDatabaseConfig {
     }
 }
 
+/// A kind of work that holds a database's handles while it runs, counted by the database's
+/// closing gate so [`ManagedDatabase::close`] can wait for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// A [`LargeBlobWriter`](crate::LargeBlobWriter), or the [`StagedBlob`](crate::StagedBlob) it finalized into.
+    BlobUpload,
+    /// An Overseer request, which for a download lasts as long as its response body.
+    #[cfg(feature = "overseer")]
+    OverseerRequest,
+    /// A major compaction Overseer runs in the background.
+    #[cfg(feature = "overseer")]
+    OverseerCompaction,
+}
+
+/// The work still holding a closed database's handles when [`ManagedDatabase::close`] stopped
+/// waiting. None of it can write to the database any more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StillOpen {
+    /// Blob writers, and staged blobs not yet dropped by every transaction holding them.
+    pub blob_uploads: usize,
+    /// Overseer requests, downloads included, which stop reading at their next step.
+    pub overseer_requests: usize,
+    /// Overseer's background compactions, which `close` always waits out, so a returned
+    /// `StillOpen` never has any.
+    compactions: usize,
+}
+
+impl StillOpen {
+    fn count_mut(&mut self, work: Work) -> &mut usize {
+        match work {
+            Work::BlobUpload => &mut self.blob_uploads,
+            #[cfg(feature = "overseer")]
+            Work::OverseerRequest => &mut self.overseer_requests,
+            #[cfg(feature = "overseer")]
+            Work::OverseerCompaction => &mut self.compactions,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl fmt::Display for StillOpen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "database closed with {} blob uploads and {} Overseer requests still holding its handles",
+            self.blob_uploads, self.overseer_requests
+        )
+    }
+}
+
+impl std::error::Error for StillOpen {}
+
+/// One per managed database, shared by everything that can write to it outside a caller's
+/// transaction. Once closed, that work stops touching the database, and [`Gate::close`] waits
+/// for it to let go of its handles.
+#[derive(Default)]
+pub(crate) struct Gate {
+    closed: AtomicBool,
+    /// Held shared by every [`Gate::write`], so `close` can wait out writes that saw the gate open.
+    writing: RwLock<()>,
+    live: Mutex<StillOpen>,
+    released: Condvar,
+    /// What lets go of its handles the moment the gate closes, like an Overseer's
+    #[cfg(feature = "overseer")]
+    revocable: Mutex<Vec<std::sync::Weak<dyn Revocable>>>,
+}
+
+/// Something holding a database's handles outside any counted work, which drops them when the
+/// database's gate closes.
+#[cfg(feature = "overseer")]
+pub(crate) trait Revocable: Send + Sync {
+    fn revoke(&self);
+}
+
+/// Counts one piece of [`Work`] as live on its gate until dropped.
+pub(crate) type GateEntry = DropGuard<(Arc<Gate>, Work), fn((Arc<Gate>, Work))>;
+
+/// Marks its gate closed when dropped, without waiting.
+type ClosingGuard = DropGuard<Arc<Gate>, fn(Arc<Gate>)>;
+
+impl Gate {
+    fn closing_guard() -> ClosingGuard {
+        ClosingGuard::new(Arc::default(), |gate| gate.mark_closed())
+    }
+
+    pub(crate) fn ensure_open(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(anyhow!("The database is closed"));
+        }
+        Ok(())
+    }
+
+    /// Runs `write` unless the gate is closed. Every disk write made outside a caller's
+    /// transaction goes through here, so once [`close`](Self::close) has marked the gate
+    /// closed and waited out the writes already running, nothing touches the disk.
+    pub(crate) fn write<R>(&self, write: impl FnOnce() -> R) -> Result<R> {
+        let _writing = self.writing.read().unwrap_or_else(PoisonError::into_inner);
+        self.ensure_open()?;
+        Ok(write())
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+        #[cfg(feature = "overseer")]
+        {
+            let revocable = std::mem::take(&mut *self.revocable.lock().unwrap_or_else(PoisonError::into_inner));
+            for revocable in revocable.iter().filter_map(std::sync::Weak::upgrade) {
+                revocable.revoke();
+            }
+        }
+    }
+
+    /// Has `revocable` let go of its handles when the gate closes, or right away if it already has.
+    #[cfg(feature = "overseer")]
+    pub(crate) fn revoke_on_close(&self, revocable: std::sync::Weak<dyn Revocable>) {
+        let mut registered = self.revocable.lock().unwrap_or_else(PoisonError::into_inner);
+        // Checked under the lock, so a close either finds this one or this sees the close
+        if self.ensure_open().is_ok() {
+            registered.retain(|other| other.strong_count() > 0);
+            registered.push(revocable);
+            return;
+        }
+        drop(registered);
+        if let Some(revocable) = revocable.upgrade() {
+            revocable.revoke();
+        }
+    }
+
+    // The counts are only ever changed in single steps under the lock, so a poisoned lock
+    // still holds valid counts.
+    fn lock_live(&self) -> MutexGuard<'_, StillOpen> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts `work` as live until the returned entry drops. Fails once the gate is closed.
+    pub(crate) fn enter(self: &Arc<Self>, work: Work) -> Result<GateEntry> {
+        let mut live = self.lock_live();
+        // Checked under the lock, so `close` either sees this entry or this sees the gate closed.
+        self.ensure_open()?;
+        *live.count_mut(work) += 1;
+        Ok(GateEntry::new((self.clone(), work), |(gate, work)| gate.leave(work)))
+    }
+
+    fn leave(&self, work: Work) {
+        let mut live = self.lock_live();
+        *live.count_mut(work) -= 1;
+        // Waiters wait on different conditions, so each recheck its own
+        self.released.notify_all();
+    }
+
+    fn close(&self, timeout: Duration) -> Result<(), StillOpen> {
+        self.mark_closed();
+        drop(self.writing.write().unwrap_or_else(PoisonError::into_inner));
+        let (live, _) = self
+            .released
+            .wait_timeout_while(self.lock_live(), timeout, |live| !live.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        // A compaction can't be stopped and keeps rewriting tables, so it's waited out past the
+        // timeout. Everything else left by then can no longer write.
+        let live = self.released.wait_while(live, |live| live.compactions > 0).unwrap_or_else(PoisonError::into_inner);
+        if live.is_empty() {
+            Ok(())
+        } else {
+            Err(*live)
+        }
+    }
+}
+
 /// The build phase of a database, handed to the [`open_managed_database`] closure.
 /// Declare each space through a [`group`](Self::group); once the closure returns,
 /// the framework garbage-collects any space that was not declared and starts the
@@ -496,6 +690,9 @@ pub struct DatabaseInitializer {
     opened: HashSet<String>,
     pending_migrations: Vec<DeferredMigration>,
     config: ManagedDatabaseConfig,
+    gate: ClosingGuard,
+    #[cfg(feature = "overseer")]
+    catalog: crate::overseer::CatalogBuilder,
 }
 
 impl DatabaseInitializer {
@@ -514,6 +711,14 @@ impl DatabaseInitializer {
             }
         }
 
+        #[cfg(feature = "overseer")]
+        let catalog = {
+            let mut catalog = crate::overseer::CatalogBuilder::default();
+            let system = vec![REGISTRY_KEYSPACE.to_owned(), SCHEMA_MAP_KEYSPACE.to_owned()];
+            catalog.register_hidden(None, crate::overseer::HiddenKind::System, system)?;
+            catalog
+        };
+
         Ok(Self {
             database,
             schema_map,
@@ -522,6 +727,9 @@ impl DatabaseInitializer {
             opened: HashSet::new(),
             pending_migrations: Vec::new(),
             config,
+            gate: Gate::closing_guard(),
+            #[cfg(feature = "overseer")]
+            catalog,
         })
     }
 
@@ -549,6 +757,9 @@ impl DatabaseInitializer {
             registry,
             opened,
             config,
+            gate,
+            #[cfg(feature = "overseer")]
+            catalog,
             ..
         } = self;
 
@@ -586,6 +797,9 @@ impl DatabaseInitializer {
             database,
             state,
             config,
+            gate,
+            #[cfg(feature = "overseer")]
+            catalog: Arc::new(catalog.finish()),
         })
     }
 
@@ -602,6 +816,10 @@ impl DatabaseInitializer {
 
     pub(crate) fn schema_map(&self) -> &SchemaMapSpace {
         &self.schema_map
+    }
+
+    pub(crate) fn gate(&self) -> &Arc<Gate> {
+        &self.gate
     }
 
     pub(crate) fn open_keyspace(&mut self, full_name: String, options: SpaceOptions) -> Result<OptimisticTxKeyspace> {
@@ -659,6 +877,10 @@ impl SpaceGroup<'_> {
         self.initializer.schema_map()
     }
 
+    pub(crate) fn gate(&self) -> &Arc<Gate> {
+        self.initializer.gate()
+    }
+
     pub(crate) fn full_name(&self, name: impl AsRef<str>) -> String {
         namespaced(&self.namespace, name)
     }
@@ -672,6 +894,32 @@ impl SpaceGroup<'_> {
     pub fn defer_migration(&mut self, migration: impl FnOnce() -> Result<()> + 'static) {
         self.initializer.defer_migration(migration);
     }
+
+    /// Adds the space `name` of this group to Overseer's catalog, failing on an id that's taken or
+    /// that Overseer's routes couldn't address.
+    #[cfg(feature = "overseer")]
+    pub(crate) fn register(&mut self, name: impl AsRef<str>, registration: crate::overseer::Registration) -> Result<()> {
+        let id = crate::overseer::SpaceId::new(&self.namespace, name.as_ref())?;
+        self.initializer.catalog.register(id, registration)
+    }
+
+    /// Lists a search space's keyspaces in Overseer's stats, owned by `name` in this group.
+    #[cfg(feature = "overseer")]
+    pub(crate) fn register_hidden(
+        &mut self,
+        name: &str,
+        kind: crate::overseer::HiddenKind,
+        keyspaces: &[&OptimisticTxKeyspace],
+    ) -> Result<()> {
+        let owner = crate::overseer::SpaceId::new(&self.namespace, name)?;
+        let keyspaces = keyspaces.iter().map(|keyspace| crate::overseer::keyspace_name(keyspace).to_owned()).collect();
+        self.initializer.catalog.register_hidden(Some(owner), kind, keyspaces)
+    }
+
+    #[cfg(feature = "overseer")]
+    pub(crate) fn catalog_mut(&mut self) -> &mut crate::overseer::CatalogBuilder {
+        &mut self.initializer.catalog
+    }
 }
 
 /// A live database produced by [`open_managed_database`], carrying the value `T`
@@ -684,9 +932,23 @@ pub struct ManagedDatabase<T> {
     database: OptimisticTxDatabase,
     state: T,
     config: ManagedDatabaseConfig,
+    gate: ClosingGuard,
+    #[cfg(feature = "overseer")]
+    catalog: Arc<crate::overseer::Catalog>,
 }
 
 impl<T> ManagedDatabase<T> {
+    /// Every space this database opened, as Overseer shows it.
+    #[cfg(feature = "overseer")]
+    pub(crate) fn catalog(&self) -> &Arc<crate::overseer::Catalog> {
+        &self.catalog
+    }
+
+    #[cfg(feature = "overseer")]
+    pub(crate) fn gate(&self) -> &Arc<Gate> {
+        &self.gate
+    }
+
     pub fn state(&self) -> &T {
         &self.state
     }
@@ -708,6 +970,22 @@ impl<T> ManagedDatabase<T> {
     /// is a `read_tx`, so serving continues throughout. Returns the archive file name.
     pub fn create_backup(&self, staging_dir: &Path, archive_dir: &Path, progress: &BackupProgress) -> Result<String> {
         run_backup(&self.database, &self.config, staging_dir, archive_dir, progress)
+    }
+
+    /// Stops every in-flight blob upload and Overseer request from touching this database, then
+    /// waits up to `timeout` for them to release their handles. From then on, blob writers and
+    /// staging fail, live writers' writes and every commit of a staged blob fail without writing,
+    /// and dropped writers and staged blobs skip their cleanup, leaving it to the store's next
+    /// open. Every [`Overseer`](crate::overseer::Overseer) built from this database answers new
+    /// requests with 503, its writes and maintenance fail without writing, and its downloads end at
+    /// their next chunk. Its background compactions can't be stopped and keep rewriting tables, so
+    /// this always waits for them to finish, even past `timeout`. Idempotent. Past the timeout,
+    /// returns the work still holding handles, none of which can write anything any more.
+    ///
+    /// Call it at the start of swapping this database out. Dropping the database closes it
+    /// too, but without waiting, and only once its last reference goes.
+    pub fn close(&self, timeout: Duration) -> Result<(), StillOpen> {
+        self.gate.close(timeout)
     }
 }
 
@@ -745,6 +1023,9 @@ pub fn open_managed_database_with<T>(
 ) -> Result<ManagedDatabase<T>> {
     let mut initializer = DatabaseInitializer::open(config)?;
     let state = init(&mut initializer)?;
+    // A policy mistake is a bug in the app, so it fails while a rollback is still free
+    #[cfg(feature = "overseer")]
+    initializer.catalog.check()?;
     on_validated()?;
     initializer.run_pending_migrations()?;
     initializer.finish(state)
@@ -848,7 +1129,7 @@ fn run_backup(
         }
     }
 
-    let timestamp = jiff::Zoned::now().strftime("%Y-%m-%d_%H-%M");
+    let timestamp = jiff::ZonedDateTime::now().strftime("%Y-%m-%d_%H-%M");
     let archive_name = format!("backup_{timestamp}{BACKUP_SUFFIX}");
     let archive_path = archive_dir.join(&archive_name);
 

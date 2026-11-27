@@ -1,8 +1,6 @@
 use std::{borrow::Cow, marker::PhantomData};
 
 use crate::{Key, SpaceKey, ToKeySlice};
-use fjall::Slice;
-use storekey::{BorrowDecode, Encode};
 
 pub struct Test<T: storekey::Encode + Key> {
     _marker: PhantomData<T>,

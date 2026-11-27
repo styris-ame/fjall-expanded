@@ -35,10 +35,10 @@ pub struct NoTx;
 
 impl Readable for NoTx {
     fn get<K: AsRef<[u8]>>(&self, partition: &OptimisticTxKeyspace, key: K) -> fjall::Result<Option<UserValue>> {
-        Ok(partition.get(key)?)
+        partition.get(key)
     }
     fn contains_key<K: AsRef<[u8]>>(&self, partition: &OptimisticTxKeyspace, key: K) -> fjall::Result<bool> {
-        Ok(partition.contains_key(key)?)
+        partition.contains_key(key)
     }
     fn iter(&self, database: &OptimisticTxDatabase, partition: &OptimisticTxKeyspace) -> Iter {
         fjall::Readable::iter(&database.read_tx(), partition)
@@ -55,10 +55,10 @@ impl Readable for NoTx {
         fjall::Readable::range(&database.read_tx(), partition, range)
     }
     fn is_empty(&self, database: &OptimisticTxDatabase, partition: &OptimisticTxKeyspace) -> fjall::Result<bool> {
-        Ok(fjall::Readable::is_empty(&database.read_tx(), partition)?)
+        fjall::Readable::is_empty(&database.read_tx(), partition)
     }
     fn len(&self, database: &OptimisticTxDatabase, partition: &OptimisticTxKeyspace) -> fjall::Result<usize> {
-        Ok(fjall::Readable::len(&database.read_tx(), partition)?)
+        fjall::Readable::len(&database.read_tx(), partition)
     }
     fn size_of<K: AsRef<[u8]>>(
         &self,
@@ -98,10 +98,10 @@ impl Readable for OptimisticWriteTx {
         fjall::Readable::range(self, partition, range)
     }
     fn is_empty(&self, _: &OptimisticTxDatabase, partition: &OptimisticTxKeyspace) -> fjall::Result<bool> {
-        Ok(fjall::Readable::is_empty(self, partition)?)
+        fjall::Readable::is_empty(self, partition)
     }
     fn len(&self, _: &OptimisticTxDatabase, partition: &OptimisticTxKeyspace) -> fjall::Result<usize> {
-        Ok(fjall::Readable::len(self, partition)?)
+        fjall::Readable::len(self, partition)
     }
     fn size_of<K: AsRef<[u8]>>(
         &self,
@@ -109,7 +109,7 @@ impl Readable for OptimisticWriteTx {
         partition: &OptimisticTxKeyspace,
         key: K,
     ) -> fjall::Result<Option<u32>> {
-        Ok(fjall::Readable::size_of(self, partition, key)?)
+        fjall::Readable::size_of(self, partition, key)
     }
     fn first_key_value(&self, partition: &OptimisticTxKeyspace) -> Option<Guard> {
         fjall::Readable::first_key_value(self, partition)
@@ -121,10 +121,10 @@ impl Readable for OptimisticWriteTx {
 
 impl Readable for Snapshot {
     fn get<K: AsRef<[u8]>>(&self, partition: &OptimisticTxKeyspace, key: K) -> fjall::Result<Option<UserValue>> {
-        Ok(fjall::Readable::get(self, partition, key)?)
+        fjall::Readable::get(self, partition, key)
     }
     fn contains_key<K: AsRef<[u8]>>(&self, partition: &OptimisticTxKeyspace, key: K) -> fjall::Result<bool> {
-        Ok(fjall::Readable::contains_key(self, partition, key)?)
+        fjall::Readable::contains_key(self, partition, key)
     }
     fn iter(&self, _: &OptimisticTxDatabase, partition: &OptimisticTxKeyspace) -> Iter {
         fjall::Readable::iter(self, partition)

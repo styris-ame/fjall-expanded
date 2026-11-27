@@ -8,7 +8,7 @@ use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, PersistMode};
 use migrateable::{HashedTypeDef, MigrateResult, Migrateable, RkyvType, Type};
 
 use crate::{
-    BackupSettings, Readable, SpaceOptions, ManagedDatabaseConfig, VersionedRkyvSpace, encode_key_prefix, namespaced,
+    BackupSettings, ManagedDatabaseConfig, Readable, SpaceOptions, VersionedRkyvSpace, encode_key_prefix, namespaced,
     open_managed_database,
 };
 
@@ -33,6 +33,7 @@ fn make_payload(id: &[u8; 16], len: usize) -> Vec<u8> {
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, HashedTypeDef)]
+#[cfg_attr(feature = "overseer", derive(zerompk::ToMessagePack, zerompk::FromMessagePack, specta::Type))]
 struct StressData {
     id: [u8; 16],
     payload: Vec<u8>,
@@ -49,12 +50,14 @@ enum StressVal {
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, HashedTypeDef)]
+#[cfg_attr(feature = "overseer", derive(zerompk::ToMessagePack, zerompk::FromMessagePack, specta::Type))]
 struct FileDataV1 {
     id: [u8; 16],
     payload: Vec<u8>,
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, HashedTypeDef)]
+#[cfg_attr(feature = "overseer", derive(zerompk::ToMessagePack, zerompk::FromMessagePack, specta::Type))]
 struct FileDataV2 {
     id: [u8; 16],
     payload: Vec<u8>,

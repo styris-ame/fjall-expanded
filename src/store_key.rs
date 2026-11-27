@@ -60,10 +60,10 @@ where
     }
 
     pub fn get(&'a self) -> T::GetType<'a> {
-        T::decode(&self.0)
+        T::decode(self.0)
     }
     pub unsafe fn get_slice(&self) -> &Slice {
-        &self.0
+        self.0
     }
     pub unsafe fn to_slice(self) -> Slice {
         self.0.clone()
