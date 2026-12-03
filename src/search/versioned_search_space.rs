@@ -4,12 +4,12 @@ use std::marker::PhantomData;
 use anyhow::{Context, Result, anyhow};
 use fjall::{OptimisticWriteTx, OwnedWriteBatch, Slice};
 use log::info;
-use migrateable::{MigrateDataKind, MigrateResult, Migrateable, Type};
+use migrateable::{MigrateDataKind, MigrateFrom, MigrateResult, Migrateable, Type};
 
 use crate::SchemaMapSpace;
 use crate::key_slice::ToKeySlice;
 use crate::managed_database::{SpaceGroup, SpaceOptions};
-use crate::schema_map_space::{SpaceSchema, ValidatedSchema};
+use crate::schema_map_space::{ValidatedSchema, migrating};
 use crate::store_key::SpaceKey;
 use crate::{KeySource, Readable};
 
@@ -29,9 +29,9 @@ enum SearchValue {
     V2(Type<Slice>),
 }
 
-impl MigrateToCurrentSearchValue for Slice {
-    fn migrate(self) -> MigrateResult<Slice> {
-        Ok(self)
+impl MigrateFrom<Slice, SearchValue, 2> for Slice {
+    fn migrate_from(prev: Slice) -> MigrateResult<Self> {
+        Ok(prev)
     }
 }
 
@@ -92,7 +92,7 @@ where
     fn open_and_validate(
         group: &mut SpaceGroup,
         options: SpaceOptions,
-    ) -> Result<(Self, String, ValidatedSchema<K, SearchValue>, SchemaMapSpace)> {
+    ) -> Result<(Self, String, ValidatedSchema, SchemaMapSpace)> {
         if K::CURRENT_DATA_KIND != MigrateDataKind::Key && K::CURRENT_DATA_KIND != MigrateDataKind::Bytes {
             return Err(anyhow!("Migrateable keys for `VersionedSearchSpace` must use the `Type` or `KeyType` data kind"));
         }
@@ -118,18 +118,9 @@ where
         Ok((space, documents_name, validated, schema_map))
     }
 
-    fn run_migration(
-        &self,
-        documents_name: &str,
-        validated: &ValidatedSchema<K, SearchValue>,
-        schema_map: &SchemaMapSpace,
-    ) -> Result<()> {
+    fn run_migration(&self, documents_name: &str, validated: &ValidatedSchema, schema_map: &SchemaMapSpace) -> Result<()> {
         self.migrate(documents_name, validated)?;
-        schema_map.write_space_schema_if_changed(
-            documents_name,
-            &validated.schema,
-            &SpaceSchema::from_migrateables(K::iter().collect(), SearchValue::iter().collect()),
-        )
+        schema_map.update_space_schema::<K, SearchValue>(documents_name, validated)
     }
 
     pub fn min_token_length(mut self, length: usize) -> Self {
@@ -218,7 +209,7 @@ where
     /// document's id is migrated when stored under an older key version, and a
     /// document stored before documents had parts becomes its own main text.
     /// Postings move over as they are, positions and all.
-    fn migrate(&self, space_name: &str, schema: &ValidatedSchema<K, SearchValue>) -> Result<()> {
+    fn migrate(&self, space_name: &str, schema: &ValidatedSchema) -> Result<()> {
         const BATCH_SIZE: usize = 1024 * 1024 * 64;
 
         let unparted = schema.stored_value_version < PARTED_VERSION;
@@ -248,9 +239,7 @@ where
                 continue;
             };
             let doc = if version != K::CURRENT_VERSION {
-                let stored = K::from_u8(version)
-                    .with_context(|| format!("'{space_name}' holds a document under unknown key version {version}"))?;
-                let migrated: Vec<u8> = stored.migrate(&doc[1..])?;
+                let migrated = K::migrate(version, &doc[1..]).with_context(|| migrating(space_name, &body))?;
                 self.versioned_id(&migrated)
             } else if parted {
                 continue;
@@ -300,6 +289,7 @@ mod tests {
 
     use super::super::index::SEPARATOR;
     use super::*;
+    use crate::schema_map_space::SpaceSchema;
     use crate::{ManagedDatabase, ManagedDatabaseConfig, open_managed_database};
 
     #[derive(Migrateable)]
@@ -314,10 +304,10 @@ mod tests {
     }
 
     /// The second version keeps an id back to front, so a migrated one shows
-    impl MigrateToCurrentSecondKey for [u8; 16] {
-        fn migrate(mut self) -> MigrateResult<[u8; 16]> {
-            self.reverse();
-            Ok(self)
+    impl MigrateFrom<[u8; 16], SecondKey, 2> for [u8; 16] {
+        fn migrate_from(mut prev: [u8; 16]) -> MigrateResult<Self> {
+            prev.reverse();
+            Ok(prev)
         }
     }
 
@@ -400,12 +390,11 @@ mod tests {
                 unpart(space, &mut tx, id(doc))?;
             }
             tx.commit()??;
-            let current = SpaceSchema::<FirstKey, SearchValue>::from_migrateables(
-                FirstKey::iter().collect(),
-                SearchValue::iter().collect(),
-            );
-            let before = SpaceSchema::from_migrateables(FirstKey::iter().collect(), vec![SearchValue::V1(PhantomData)]);
-            schema_map.write_space_schema_if_changed(name, &current, &before)?;
+            let before = SpaceSchema {
+                keys: FirstKey::VERSIONS.iter().collect(),
+                values: vec![&SearchValue::VERSIONS[0]],
+            };
+            schema_map.write_space_schema(name, &before)?;
             db.persist(PersistMode::SyncAll)?;
         }
 

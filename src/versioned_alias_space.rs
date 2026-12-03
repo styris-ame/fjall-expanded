@@ -1,24 +1,22 @@
 use std::marker::PhantomData;
 use std::ops::RangeBounds;
 
-use anyhow::Result;
-use anyhow::anyhow;
+use anyhow::{Result, anyhow};
 use fjall::{Slice, UserValue};
-use log::info;
 use migrateable::MigrateDataKind;
 use migrateable::Migrateable;
 
 use crate::SchemaMapSpace;
-use crate::schema_map_space::{SpaceSchema, ValidatedSchema};
+use crate::schema_map_space::{ValidatedSchema, migrate_versioned_space};
 use crate::versioned_key::VersionedKeyRef;
 use crate::versioned_key::{make_versioned_prefix, make_versioned_range};
 use crate::versioned_key_slice::ToVersionedKeySlice;
 use crate::{AliasGuard, ReturnType};
 
-use fjall::{Iter, OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx, OwnedWriteBatch};
+use fjall::{Iter, OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx};
 
 use crate::managed_database::{SpaceGroup, SpaceOptions};
-use crate::{IterExtensions, KeySource, OverseerKey, Readable, VersionedKey, WriteTxExtensions};
+use crate::{KeySource, OverseerKey, Readable, VersionedKey, WriteTxExtensions};
 
 // ── VersionedAliasSpace struct ──────────────────────────────────────────────────
 
@@ -77,7 +75,9 @@ where
     pub fn stage_open(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
         let (space, full_name, validated, schema_map) = Self::open_and_validate(group, &name, options)?;
         let migrator = space.clone();
-        group.defer_migration(move || migrator.run_migration(&full_name, &validated, &schema_map));
+        group.defer_migration(move || {
+            migrate_versioned_space::<K, V>(&migrator.database, &migrator.inner, &full_name, &validated, &schema_map)
+        });
         #[cfg(feature = "overseer")]
         group.register(name, crate::overseer::Registration::versioned_alias::<K, V>(&space.inner))?;
         Ok(space)
@@ -87,7 +87,7 @@ where
         group: &mut SpaceGroup,
         name: impl AsRef<str>,
         options: SpaceOptions,
-    ) -> Result<(Self, String, ValidatedSchema<K, V>, SchemaMapSpace)> {
+    ) -> Result<(Self, String, ValidatedSchema, SchemaMapSpace)> {
         if K::CURRENT_DATA_KIND != MigrateDataKind::Key && K::CURRENT_DATA_KIND != MigrateDataKind::Bytes {
             return Err(anyhow!("Migrateable keys for `VersionedAliasSpace` must use the `Type` or `KeyType` data kind"));
         }
@@ -104,129 +104,6 @@ where
         let validated = group.schema_map().check_space_schema_and_insert_if_empty::<K, V>(&full_name)?;
         let schema_map = group.schema_map().clone();
         Ok((space, full_name, validated, schema_map))
-    }
-
-    fn run_migration(&self, full_name: &str, validated: &ValidatedSchema<K, V>, schema_map: &SchemaMapSpace) -> Result<()> {
-        self.migrate(full_name, validated)?;
-        schema_map.write_space_schema_if_changed(
-            full_name,
-            &validated.schema,
-            &SpaceSchema::from_migrateables(K::iter().collect(), V::iter().collect()),
-        )
-    }
-
-    fn migrate(&self, space_name: &str, schema: &ValidatedSchema<K, V>) -> Result<()> {
-        const BATCH_SIZE: usize = 1024 * 1024 * 64;
-
-        for (key_version, _) in schema.schema.key_schema.iter() {
-            if key_version.to_u8() >= K::CURRENT_VERSION || key_version.to_u8() < schema.stored_key_version {
-                continue;
-            }
-
-            let mut logged = false;
-
-            loop {
-                let mut results_size = 0;
-                let mut results = Vec::with_capacity(1024);
-                for kv in self.database.read_tx().iter_prefixed(&self.database, &self.inner, [key_version.to_u8()]) {
-                    if !logged {
-                        info!("Migrating keys in '{space_name}' from version {} to {}", key_version.to_u8(), K::CURRENT_VERSION);
-                        logged = true;
-                    }
-
-                    let (key, value) = kv?;
-
-                    results_size += (1024 * 16) + (key.len() + value.len());
-                    results.push((key, value));
-
-                    if results_size >= BATCH_SIZE {
-                        break;
-                    }
-                }
-
-                if results.is_empty() {
-                    break;
-                }
-
-                let mut tx = OwnedWriteBatch::with_capacity(self.database.inner().clone(), results.len() * 2);
-
-                for (key, mut value) in results.into_iter() {
-                    let value_version = V::from_u8(key[1]).ok_or(anyhow!("Expected valid value version in migrating key"))?;
-                    if value_version.to_u8() < V::CURRENT_VERSION {
-                        value = value_version.migrate(value)?;
-                    }
-
-                    let migrated: Vec<u8> = key_version.migrate(&key[2..])?;
-                    let mut new_key = Vec::with_capacity(migrated.len() + 2);
-                    new_key.push(K::CURRENT_VERSION);
-                    new_key.push(V::CURRENT_VERSION);
-                    new_key.extend_from_slice(&migrated);
-
-                    tx.remove(self.inner.inner(), key);
-                    tx.insert(self.inner.inner(), new_key, value);
-                }
-
-                tx.commit()?;
-                crate::wait_for_write_buffer(self.database.inner());
-            }
-        }
-
-        for (value_version, _) in schema.schema.value_schema.iter() {
-            if value_version.to_u8() >= V::CURRENT_VERSION || value_version.to_u8() < schema.stored_value_version {
-                continue;
-            }
-
-            let mut logged = false;
-
-            loop {
-                let mut results_size = 0;
-                let mut results = Vec::with_capacity(1024);
-                for kv in self.database.read_tx().iter_prefixed(
-                    &self.database,
-                    &self.inner,
-                    [K::CURRENT_VERSION, value_version.to_u8()],
-                ) {
-                    if !logged {
-                        info!(
-                            "Migrating values in '{space_name}' from version {} to {}",
-                            value_version.to_u8(),
-                            V::CURRENT_VERSION
-                        );
-                        logged = true;
-                    }
-
-                    let (key, value) = kv?;
-
-                    results_size += (1024 * 16) + (key.len() + value.len());
-                    results.push((key, value));
-
-                    if results_size >= BATCH_SIZE {
-                        break;
-                    }
-                }
-
-                if results.is_empty() {
-                    break;
-                }
-
-                let mut tx = OwnedWriteBatch::with_capacity(self.database.inner().clone(), results.len() * 2);
-
-                for (key, value) in results.into_iter() {
-                    let mut new_key = key.to_vec();
-                    new_key[1] = V::CURRENT_VERSION;
-
-                    let new_value: Vec<u8> = value_version.migrate(&value)?;
-
-                    tx.remove(self.inner.inner(), key);
-                    tx.insert(self.inner.inner(), new_key, new_value);
-                }
-
-                tx.commit()?;
-                crate::wait_for_write_buffer(self.database.inner());
-            }
-        }
-
-        Ok(())
     }
 }
 

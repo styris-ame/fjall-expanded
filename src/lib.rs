@@ -32,7 +32,9 @@ pub use alias_space::AliasSpace;
 pub use held_blob_space::{HeldBlobSpace, HoldList, HoldReason, Variant};
 pub use key_slice::ToKeySlice;
 #[cfg(feature = "migrateable")]
-pub use large_blob_space::{BlobTx, BlobWriteTx, LargeBlobReader, LargeBlobSpace, LargeBlobWriter, StagedBlob};
+pub use large_blob_space::{
+    BlobTx, BlobWriteTx, ChunkSize, LargeBlobReader, LargeBlobSpace, LargeBlobWriter, PartialBlob, StagedBlob,
+};
 pub use managed_database::{
     BACKUP_SUFFIX, BackupEntry, BackupProgress, BackupSettings, BlobOptions, DatabaseInitializer, FilterConfig, ManagedDatabase,
     ManagedDatabaseConfig, SpaceGroup, SpaceOptions, StillOpen, is_backup_archive, list_backups, namespaced,

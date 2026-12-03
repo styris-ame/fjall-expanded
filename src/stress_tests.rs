@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use easy_rkyv::TrustedRkyvImpl;
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, PersistMode};
-use migrateable::{HashedTypeDef, MigrateResult, Migrateable, RkyvType, Type};
+use migrateable::{HashedTypeDef, MigrateFrom, MigrateResult, Migrateable, RkyvType, Type};
 
 use crate::{
     BackupSettings, ManagedDatabaseConfig, Readable, SpaceOptions, VersionedRkyvSpace, encode_key_prefix, namespaced,
@@ -80,11 +80,11 @@ enum FileValV2 {
     V2(RkyvType<FileDataV2>),
 }
 
-impl MigrateToCurrentFileValV2 for FileDataV1 {
-    fn migrate(self) -> MigrateResult<FileDataV2> {
-        Ok(FileDataV2 {
-            id: self.id,
-            payload: self.payload,
+impl MigrateFrom<FileDataV1, FileValV2, 2> for FileDataV2 {
+    fn migrate_from(prev: FileDataV1) -> MigrateResult<Self> {
+        Ok(Self {
+            id: prev.id,
+            payload: prev.payload,
             migrated: true,
         })
     }

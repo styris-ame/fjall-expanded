@@ -509,7 +509,9 @@ impl ManagedDatabaseConfig {
 /// closing gate so [`ManagedDatabase::close`] can wait for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Work {
-    /// A [`LargeBlobWriter`](crate::LargeBlobWriter), or the [`StagedBlob`](crate::StagedBlob) it finalized into.
+    /// A [`LargeBlobWriter`](crate::LargeBlobWriter), or the [`StagedBlob`](crate::StagedBlob) it finalized into,
+    /// or a [`StagedBlob`](crate::StagedBlob) from a finished [`PartialBlob`](crate::PartialBlob). An unfinished
+    /// partial blob keeps nothing open, so it isn't counted.
     BlobUpload,
     /// An Overseer request, which for a download lasts as long as its response body.
     #[cfg(feature = "overseer")]
@@ -974,10 +976,10 @@ impl<T> ManagedDatabase<T> {
 
     /// Stops every in-flight blob upload and Overseer request from touching this database, then
     /// waits up to `timeout` for them to release their handles. From then on, blob writers and
-    /// staging fail, live writers' writes and every commit of a staged blob fail without writing,
-    /// and dropped writers and staged blobs skip their cleanup, leaving it to the store's next
-    /// open. Every [`Overseer`](crate::overseer::Overseer) built from this database answers new
-    /// requests with 503, its writes and maintenance fail without writing, and its downloads end at
+    /// staging fail, live writers' writes, every use of a partial blob and every commit of a
+    /// staged blob fail without writing, and dropped writers and staged blobs skip their cleanup,
+    /// leaving it, and any partial blob's, to the store's next open. Every
+    /// [`Overseer`](crate::overseer::Overseer) built from this database answers new requests with 503, its writes and maintenance fail without writing, and its downloads end at
     /// their next chunk. Its background compactions can't be stopped and keep rewriting tables, so
     /// this always waits for them to finish, even past `timeout`. Idempotent. Past the timeout,
     /// returns the work still holding handles, none of which can write anything any more.

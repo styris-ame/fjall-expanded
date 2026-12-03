@@ -2,9 +2,8 @@ use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use easy_rkyv::Rkyv;
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx, OwnedWriteBatch, Slice};
 use log::info;
@@ -14,17 +13,15 @@ use rkyv::bytecheck::CheckBytes;
 use rkyv::ser::allocator::ArenaHandle;
 use rkyv::{Archive, Deserialize, Portable, Serialize, rancor};
 
-use crate::large_blob_space::LargeBlobValue;
+use crate::large_blob_space::{LargeBlobValue, next_space_id};
 use crate::managed_database::{Gate, SpaceGroup, SpaceOptions};
-use crate::schema_map_space::{SpaceSchema, ValidatedSchema};
+use crate::schema_map_space::{ValidatedSchema, migrating};
 use crate::{
-    BlobTx, IterExtensions, KeySource, LargeBlobReader, LargeBlobSpace, LargeBlobWriter, OverseerKey, OverseerValue, Readable,
-    SchemaMapSpace, SpaceKey, StagedBlob, ToKeySlice,
+    BlobTx, ChunkSize, IterExtensions, KeySource, LargeBlobReader, LargeBlobSpace, LargeBlobWriter, OverseerKey, OverseerValue,
+    PartialBlob, Readable, SchemaMapSpace, SpaceKey, StagedBlob, ToKeySlice,
 };
 
 const MIGRATION_BATCH: usize = 4096;
-
-static NEXT_SPACE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Holders or keys, each with the reasons of its hold, as [`HeldBlobSpace::holds`] and
 /// [`HeldBlobSpace::held_by`] return them.
@@ -129,11 +126,11 @@ where
 }
 
 /// The validated schemas of the two hold keyspaces, carried into the deferred migration.
-struct HoldSchemas<K: Migrateable, H: Migrateable, R: Migrateable> {
+struct HoldSchemas {
     holds_name: String,
-    holds: ValidatedSchema<K, R>,
+    holds: ValidatedSchema,
     held_name: String,
-    held: ValidatedSchema<H, LargeBlobValue>,
+    held: ValidatedSchema,
     schema_map: SchemaMapSpace,
 }
 
@@ -166,13 +163,13 @@ where
     /// variant, in the order given: `let (files, [display, original]) = …`. Migrations run after every
     /// space has validated, the variants' own first.
     ///
-    /// `options` and `chunk_size` apply to every variant, as in [`LargeBlobSpace::stage_open`].
+    /// `options` applies to every variant, as in [`LargeBlobSpace::stage_open`]. Each write picks
+    /// its own blob's chunk size.
     pub fn stage_open<const N: usize>(
         group: &mut SpaceGroup,
         name: impl AsRef<str>,
         variants: [&str; N],
         options: SpaceOptions,
-        chunk_size: u32,
     ) -> Result<(Self, [Variant; N])> {
         if H::CURRENT_DATA_KIND != MigrateDataKind::Key && H::CURRENT_DATA_KIND != MigrateDataKind::Bytes {
             return Err(anyhow!("Migrateable holders for `HeldBlobSpace` must use the `Type` or `KeyType` data kind"));
@@ -190,9 +187,7 @@ where
         // Overseer shows the variants as part of this space, not as blob spaces of their own
         let variants = variants
             .into_iter()
-            .map(|variant| {
-                Ok((variant.to_string(), LargeBlobSpace::stage_open_unregistered(group, variant, options.clone(), chunk_size)?))
-            })
+            .map(|variant| Ok((variant.to_string(), LargeBlobSpace::stage_open_unregistered(group, variant, options.clone())?)))
             .collect::<Result<_>>()?;
 
         let name = name.as_ref();
@@ -204,7 +199,7 @@ where
             held: group.open_keyspace(held_name.clone(), SpaceOptions::default())?,
             database: group.database().clone(),
             gate: group.gate().clone(),
-            id: NEXT_SPACE_ID.fetch_add(1, Ordering::Relaxed),
+            id: next_space_id(),
             _marker: PhantomData,
         };
 
@@ -234,20 +229,12 @@ where
         Ok((space, handles))
     }
 
-    fn run_migration(&self, schemas: &HoldSchemas<K, H, R>) -> Result<()> {
+    fn run_migration(&self, schemas: &HoldSchemas) -> Result<()> {
         self.migrate_keys(&schemas.holds_name, &schemas.holds)?;
         self.migrate_holders(&schemas.held_name, &schemas.held)?;
         self.migrate_reasons(&schemas.holds_name, &schemas.holds)?;
-        schemas.schema_map.write_space_schema_if_changed(
-            &schemas.holds_name,
-            &schemas.holds.schema,
-            &SpaceSchema::from_migrateables(K::iter().collect(), R::iter().collect()),
-        )?;
-        schemas.schema_map.write_space_schema_if_changed(
-            &schemas.held_name,
-            &schemas.held.schema,
-            &SpaceSchema::from_migrateables(H::iter().collect(), LargeBlobValue::iter().collect()),
-        )
+        schemas.schema_map.update_space_schema::<K, R>(&schemas.holds_name, &schemas.holds)?;
+        schemas.schema_map.update_space_schema::<H, LargeBlobValue>(&schemas.held_name, &schemas.held)
     }
 
     /// Reads up to a batch of entries whose key starts with `version`. Each batch reads afresh, since a
@@ -257,24 +244,17 @@ where
     }
 
     /// Rewrites old key versions in `holds`, and their mirrors in `held` in the same batch.
-    fn migrate_keys(&self, space_name: &str, schema: &ValidatedSchema<K, R>) -> Result<()> {
-        for (version, _) in schema.schema.key_schema.iter() {
-            if version.to_u8() >= K::CURRENT_VERSION || version.to_u8() < schema.stored_key_version {
-                continue;
-            }
-
+    fn migrate_keys(&self, space_name: &str, schema: &ValidatedSchema) -> Result<()> {
+        let version = schema.stored_key_version;
+        if version < K::CURRENT_VERSION {
             let mut logged = false;
             loop {
-                let entries = self.old_version_batch(&self.holds, version.to_u8())?;
+                let entries = self.old_version_batch(&self.holds, version)?;
                 if entries.is_empty() {
                     break;
                 }
                 if !logged {
-                    info!(
-                        "Migrating held blob keys in '{space_name}' from version {} to {}",
-                        version.to_u8(),
-                        K::CURRENT_VERSION
-                    );
+                    info!("Migrating held blob keys in '{space_name}' from version {} to {}", version, K::CURRENT_VERSION);
                     logged = true;
                 }
 
@@ -283,20 +263,20 @@ where
                 for (holds_key, value) in entries {
                     let mut stored = StoredHold::decode(&value)?;
                     let (old_key, holder) = split_entry_key(&holds_key, stored.key_len)?;
-                    let new_key: Vec<u8> = version.migrate(old_key)?;
+                    let new_key = K::migrate(version, old_key).with_context(|| migrating(space_name, &holds_key))?;
                     let new_holds_key = [&[K::CURRENT_VERSION][..], &new_key, holder].concat();
 
                     if !new_keys.insert(new_holds_key.clone()) || self.holds.contains_key(&new_holds_key)? {
                         return Err(anyhow!(
                             "Migrating held blob keys in '{space_name}' from version {} maps two holds onto the same key",
-                            version.to_u8()
+                            version
                         ));
                     }
 
                     stored.key_len = new_key.len();
                     batch.remove(self.holds.inner(), holds_key.clone());
                     batch.insert(self.holds.inner(), new_holds_key, stored.encode()?);
-                    batch.remove(self.held.inner(), [holder, &[version.to_u8()][..], old_key].concat());
+                    batch.remove(self.held.inner(), [holder, &[version][..], old_key].concat());
                     batch.insert(
                         self.held.inner(),
                         [holder, &[K::CURRENT_VERSION][..], &new_key].concat(),
@@ -313,24 +293,17 @@ where
     }
 
     /// Rewrites old holder versions in `held`, and their mirrors in `holds` in the same batch.
-    fn migrate_holders(&self, space_name: &str, schema: &ValidatedSchema<H, LargeBlobValue>) -> Result<()> {
-        for (version, _) in schema.schema.key_schema.iter() {
-            if version.to_u8() >= H::CURRENT_VERSION || version.to_u8() < schema.stored_key_version {
-                continue;
-            }
-
+    fn migrate_holders(&self, space_name: &str, schema: &ValidatedSchema) -> Result<()> {
+        let version = schema.stored_key_version;
+        if version < H::CURRENT_VERSION {
             let mut logged = false;
             loop {
-                let entries = self.old_version_batch(&self.held, version.to_u8())?;
+                let entries = self.old_version_batch(&self.held, version)?;
                 if entries.is_empty() {
                     break;
                 }
                 if !logged {
-                    info!(
-                        "Migrating held blob holders in '{space_name}' from version {} to {}",
-                        version.to_u8(),
-                        H::CURRENT_VERSION
-                    );
+                    info!("Migrating held blob holders in '{space_name}' from version {} to {}", version, H::CURRENT_VERSION);
                     logged = true;
                 }
 
@@ -338,17 +311,17 @@ where
                 let mut new_keys = HashSet::with_capacity(entries.len());
                 for (held_key, value) in entries {
                     let (old_holder, key) = split_entry_key(&held_key, decode_len(&value)?)?;
-                    let new_holder: Vec<u8> = version.migrate(old_holder)?;
+                    let new_holder = H::migrate(version, old_holder).with_context(|| migrating(space_name, &held_key))?;
                     let new_held_key = [&[H::CURRENT_VERSION][..], &new_holder, key].concat();
 
                     if !new_keys.insert(new_held_key.clone()) || self.held.contains_key(&new_held_key)? {
                         return Err(anyhow!(
                             "Migrating held blob holders in '{space_name}' from version {} maps two holders onto the same one",
-                            version.to_u8()
+                            version
                         ));
                     }
 
-                    let old_holds_key = [key, &[version.to_u8()][..], old_holder].concat();
+                    let old_holds_key = [key, &[version][..], old_holder].concat();
                     let hold = self
                         .holds
                         .get(&old_holds_key)?
@@ -370,12 +343,9 @@ where
 
     /// Rewrites holds stored under an old reason version. The version lives in the value, so this walks
     /// every hold once, in key order.
-    fn migrate_reasons(&self, space_name: &str, schema: &ValidatedSchema<K, R>) -> Result<()> {
-        for (version, _) in schema.schema.value_schema.iter() {
-            if version.to_u8() >= R::CURRENT_VERSION || version.to_u8() < schema.stored_value_version {
-                continue;
-            }
-
+    fn migrate_reasons(&self, space_name: &str, schema: &ValidatedSchema) -> Result<()> {
+        let version = schema.stored_value_version;
+        if version < R::CURRENT_VERSION {
             let mut logged = false;
             let mut after = Bound::Unbounded;
             loop {
@@ -395,22 +365,19 @@ where
                 let mut batch = OwnedWriteBatch::with_capacity(self.database.inner().clone(), entries.len());
                 for (holds_key, value) in entries {
                     let stored = StoredHold::decode(&value)?;
-                    if stored.version != version.to_u8() {
+                    if stored.version != version {
                         continue;
                     }
                     if !logged {
-                        info!(
-                            "Migrating held blob reasons in '{space_name}' from version {} to {}",
-                            version.to_u8(),
-                            R::CURRENT_VERSION
-                        );
+                        info!("Migrating held blob reasons in '{space_name}' from version {} to {}", version, R::CURRENT_VERSION);
                         logged = true;
                     }
 
                     // Two old reasons can migrate to the same new one, which is kept once.
                     let mut reasons = Vec::with_capacity(stored.reasons.len());
                     for reason in &stored.reasons {
-                        let migrated: Vec<u8> = version.migrate(reason.as_slice())?;
+                        let migrated =
+                            R::migrate(version, reason.as_slice()).with_context(|| migrating(space_name, &holds_key))?;
                         let reason = Rkyv::deserialize_untrusted::<R::Current>(&migrated)?;
                         if !reasons.contains(&reason) {
                             reasons.push(reason);
@@ -454,15 +421,63 @@ where
         }
     }
 
-    /// Starts staging a blob for `variant`. The staged blob remembers its variant for
-    /// [`commit_held`](Self::commit_held).
-    pub fn writer(&self, variant: Variant) -> Result<LargeBlobWriter> {
-        self.variant(variant)?.writer()
+    /// Starts staging a blob for `variant` in chunks of `chunk_size`. The staged blob remembers its
+    /// variant for [`commit_held`](Self::commit_held).
+    pub fn writer(&self, variant: Variant, chunk_size: ChunkSize) -> Result<LargeBlobWriter> {
+        self.variant(variant)?.writer(chunk_size)
     }
 
     /// Stages `bytes` for `variant` in one call, for payloads already in memory.
-    pub fn stage(&self, variant: Variant, bytes: &[u8]) -> Result<StagedBlob> {
-        self.variant(variant)?.stage(bytes)
+    pub fn stage(&self, variant: Variant, bytes: &[u8], chunk_size: ChunkSize) -> Result<StagedBlob> {
+        self.variant(variant)?.stage(bytes, chunk_size)
+    }
+
+    /// Starts staging a blob for `variant` one chunk at a time, as
+    /// [`LargeBlobSpace::start_partial`] does. The partial blob remembers its variant, so the
+    /// functions that take it find the variant themselves.
+    pub fn start_partial(&self, variant: Variant, chunk_size: ChunkSize) -> Result<PartialBlob> {
+        self.variant(variant)?.start_partial(chunk_size)
+    }
+
+    /// The variant that started `partial`, if it's from this opening of this space.
+    fn partial_variant(&self, partial: &PartialBlob) -> Option<&LargeBlobSpace<K>> {
+        self.variants.iter().map(|(_, space)| space).find(|space| space.owns(partial))
+    }
+
+    /// [`LargeBlobSpace::append_partial`] on the variant that started `partial`. False if it isn't
+    /// from this opening of this space.
+    pub fn append_partial(&self, partial: &mut PartialBlob, chunk: &[u8]) -> Result<bool> {
+        match self.partial_variant(partial) {
+            Some(space) => space.append_partial(partial, chunk),
+            None => Ok(false),
+        }
+    }
+
+    /// [`LargeBlobSpace::read_partial`] on the variant that started `partial`. None if it isn't from
+    /// this opening of this space.
+    pub fn read_partial(&self, partial: &PartialBlob) -> Result<Option<Vec<u8>>> {
+        match self.partial_variant(partial) {
+            Some(space) => space.read_partial(partial),
+            None => Ok(None),
+        }
+    }
+
+    /// [`LargeBlobSpace::finish_partial`] on the variant that started `partial`, ready for
+    /// [`commit_held`](Self::commit_held). None if it isn't from this opening of this space.
+    pub fn finish_partial(&self, partial: PartialBlob) -> Result<Option<StagedBlob>> {
+        match self.partial_variant(&partial) {
+            Some(space) => space.finish_partial(partial),
+            None => Ok(None),
+        }
+    }
+
+    /// [`LargeBlobSpace::discard_partial`] on the variant that started `partial`. Does nothing if it
+    /// isn't from this opening of this space.
+    pub fn discard_partial(&self, partial: PartialBlob) -> Result<()> {
+        match self.partial_variant(&partial) {
+            Some(space) => space.discard_partial(partial),
+            None => Ok(()),
+        }
     }
 
     /// Commits the staged blobs under `key` and adds the hold, atomically. Each staged blob already
