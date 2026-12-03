@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use charabia::Tokenize;
+use migrateable::derivation_part;
 
+#[derivation_part]
 pub const DEFAULT_MIN_TOKEN_LENGTH: usize = 3;
 
 /// Normalizes `text` into a sorted, de-duplicated set of word lemmas, dropping
@@ -35,6 +37,10 @@ pub fn tokenize_counts(text: &str, min_length: usize) -> BTreeMap<String, u32> {
 /// index among the length-passing word tokens), so the index can score in-order
 /// term proximity. Positions per lemma are ascending; kept tokens are numbered
 /// consecutively, so two words written next to each other are one apart.
+///
+/// What documents are indexed by, so it's marked for the derivations of crates
+/// storing them to name, along with [`DEFAULT_MIN_TOKEN_LENGTH`].
+#[derivation_part]
 pub fn tokenize_positions(text: &str, min_length: usize) -> BTreeMap<String, Vec<u32>> {
     let mut positions: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut index = 0u32;
