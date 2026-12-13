@@ -26,7 +26,7 @@ fs-more = "0.8"
 fs4 = "1.1"
 bytesize = "2"
 arc-swap = "1.9.5"
-jiff = "1.0"
+jiff = "1.1"
 uuid = { version = "1", features = ["v7", "fast-rng"] }
 charabia = { version = "0.10.0", optional = true, default-features = false }
 
@@ -36,8 +36,8 @@ http-body-util = { version = "0.1", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "sync", "time"] }
 futures-util = { version = "0.3", optional = true }
 zerompk = { git = "https://github.com/styris-forks/zerompk", branch = "main", optional = true }
-specta = { version = "2.0.0-rc.28", optional = true, features = ["derive", "bytes"] }
-specta-typescript = { version = "0.0.15", optional = true }
+specta = { version = "2.0.0-rc.29", optional = true, features = ["derive", "bytes1"] }
+specta-typescript = { version = "0.0.16", optional = true }
 base64 = { version = "0.23", optional = true }
 xxhash-rust = { version = "0.8", optional = true, features = ["xxh3"] }
 blake3 = { version = "1.8", optional = true }

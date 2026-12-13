@@ -71,8 +71,14 @@ run = [
 [tasks.upgrade]
 description = 'Upgrade Cargo.toml deps (breaking/latest) and Cargo.lock'
 depends = ['rust:update']
+# mise pipes the output to prefix it, which turns off cargo's and cargo-edit's colors
+env = { CARGO_TERM_COLOR = 'always', CLICOLOR_FORCE = '1' }
+# cargo upgrade resolves offline from cargo's cached index, which only refreshes the crates cargo itself has looked
+# up, so it can miss new releases of indirect ones and fail when the versions it knows of are yanked. An online
+# update first refreshes the whole tree.
 run = [
   'cargo install cargo-edit',
+  'cargo update',
   'cargo upgrade --incompatible',
   'cargo update',
 ]

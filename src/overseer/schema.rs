@@ -3,10 +3,13 @@ use std::fmt::Write;
 use anyhow::{Context, Result, anyhow};
 use specta::Types;
 use specta::datatype::{DataType, Field, Fields, NamedDataType, NamedReference, NamedReferenceType, Reference};
-use specta::markers::{SERDE_CONTAINER_RENAME_SERIALIZE, TYPE_OVERRIDE_MARKER};
 
 use crate::overseer::catalog::{Catalog, SpaceKind, TypeSlot};
 use crate::overseer::codec::PrefixLayout;
+
+// The attribute keys specta's derive writes, which it no longer names itself
+const SERDE_CONTAINER_RENAME_SERIALIZE: &str = "serde:container:rename_serialize";
+const TYPE_OVERRIDE_MARKER: &str = "specta:type_override";
 
 /// The JSON subset the schema is written in, which is also valid TypeScript. Objects keep their
 /// insertion order and everything is sorted before it's built, so the output only changes when the
@@ -115,7 +118,7 @@ fn schema_name(named: &NamedDataType) -> &str {
         _ => None,
     };
     attributes
-        .and_then(|attributes| attributes.get_named_as::<String>(SERDE_CONTAINER_RENAME_SERIALIZE))
+        .and_then(|attributes| attributes.get_as::<String>(SERDE_CONTAINER_RENAME_SERIALIZE))
         .map_or(&named.name, String::as_str)
 }
 
@@ -389,7 +392,7 @@ fn prefix(layout: PrefixLayout) -> Json {
 fn named_types(describer: &Describer<'_>) -> Result<Vec<(String, Json)>> {
     let mut defined: Vec<(&str, &NamedDataType, &DataType)> = describer
         .types
-        .into_unsorted_iter()
+        .iter_unsorted()
         .filter_map(|named| Some((schema_name(named), named, named.ty.as_ref()?)))
         .collect();
     defined.sort_by_key(|(name, ..)| *name);
