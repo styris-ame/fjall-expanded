@@ -62,8 +62,11 @@ run = 'rustup update stable'
 [tasks.update]
 description = 'Update Cargo.toml deps (non-breaking) and Cargo.lock'
 depends = ['rust:update']
+# The same as upgrade's, below
+env = { CARGO_TERM_COLOR = 'always', CLICOLOR_FORCE = '1' }
 run = [
   'cargo install cargo-edit',
+  'cargo update',
   'cargo upgrade',
   'cargo update',
 ]
